@@ -4,10 +4,10 @@
   [
     {
       
-      "wingSpan":       50,
+      "wingSpan":       20,
       "bodyLength":        10,
-      "verticalTailHeight":    20,
-      "wingsToBodyRatio": 0.667
+      "verticalTailHeight":    5,
+      "wingsToBodyRatio": 0.1
     }
   ],
   "Aircraft_Mesh":

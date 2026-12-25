@@ -482,18 +482,115 @@ def _rescaled_mesh_cfg(mesh_cfg, M_mesh2body, cob):
     return out
 
 
+def _coords_wrt_camera(points_by_name, cam_origin, forward, right, up):
+    """Return {name: (n, 3)} keypoint positions in the camera frame.
+
+    The camera axes match the projection convention: X = right, Y = up,
+    Z = forward (depth along the boresight). Inputs are ENU world points (n, 3).
+    """
+    coords = {}
+    for name, p_enu in points_by_name.items():
+        diff = p_enu - cam_origin
+        coords[name] = np.stack([np.sum(diff * right, axis=1),
+                                 np.sum(diff * up, axis=1),
+                                 np.sum(diff * forward, axis=1)], axis=1)
+    return coords
+
+
+def _sibling_output(output_json, new_tail):
+    """Derive a paired output path (e.g. _coords_wrt_camera.json) from a camera_view path."""
+    suffix = "_camera_view.json"
+    if output_json.endswith(suffix):
+        return output_json[:-len(suffix)] + new_tail
+    return output_json.rsplit(".json", 1)[0] + new_tail
+
+
+def _frame_velocities(traj_ENU, times):
+    """Aircraft velocity in world ENU per frame via finite differences (m/s)."""
+    t = np.asarray(times, float)
+    if t.size >= 2 and np.all(np.diff(t) > 0):
+        return np.gradient(traj_ENU, t, axis=0)
+    warnings.warn("time stamps are not strictly increasing; using unit-step velocity.")
+    return np.gradient(traj_ENU, axis=0)
+
+
+def _write_metadata(ids, traj_ENU, lock_ENU, cam_origin, forward, right, up, times, output_meta):
+    """Write per-frame range and aircraft velocity (world and camera frames).
+
+    range: camera-to-lock-point distance (m), the lock point being the aircraft
+    position perturbed by the lock deltas. velocity_wrt_world: ENU components (m/s).
+    velocity_wrt_camera: the aircraft ground velocity expressed in the camera axes
+    (X=right, Y=up, Z=forward), i.e. the same physical vector in a rotated basis.
+    velocity_wrt_camera_rotating: the time-derivative of the aircraft position as
+    measured in the rotating (tracking) camera frame, so it also captures the
+    apparent motion induced by the gimbal rotation.
+    """
+    v_world = _frame_velocities(traj_ENU, times)
+    rng = np.linalg.norm(lock_ENU - cam_origin, axis=1)
+    vx = np.sum(v_world * right, axis=1)
+    vy = np.sum(v_world * up, axis=1)
+    vz = np.sum(v_world * forward, axis=1)
+
+    # Aircraft position in the (rotating) camera frame, then its time-derivative.
+    diff = traj_ENU - cam_origin
+    pos_cam = np.stack([np.sum(diff * right, axis=1), np.sum(diff * up, axis=1),
+                        np.sum(diff * forward, axis=1)], axis=1)
+    v_cam_rot = _frame_velocities(pos_cam, times)
+
+    frames = []
+    for k, pid in enumerate(ids):
+        frames.append({
+            "id": pid,
+            "range": round(float(rng[k]), 4),
+            "velocity_wrt_camera": [round(float(vx[k]), 4), round(float(vy[k]), 4),
+                                    round(float(vz[k]), 4)],
+            "velocity_wrt_camera_rotating": [round(float(v_cam_rot[k, 0]), 4),
+                                             round(float(v_cam_rot[k, 1]), 4),
+                                             round(float(v_cam_rot[k, 2]), 4)],
+            "velocity_wrt_world": [round(float(v_world[k, 0]), 4), round(float(v_world[k, 1]), 4),
+                                   round(float(v_world[k, 2]), 4)],
+        })
+    with open(output_meta, "w") as f:
+        json.dump({"metadata": frames}, f, indent=2)
+
+
+def _write_coords(ids, coords, keys, output_coords, root_key):
+    """Write per-frame 3D keypoint coordinates to a JSON file under `root_key`.
+
+    `coords` maps each keypoint name to an (n, 3) array; `root_key` selects the
+    frame ("coords_wrt_camera" or "coords_wrt_world").
+    """
+    frames = []
+    for k, pid in enumerate(ids):
+        fr = {"id": pid}
+        for name in keys:
+            fr[name] = [round(float(coords[name][k, 0]), 4),
+                        round(float(coords[name][k, 1]), 4),
+                        round(float(coords[name][k, 2]), 4)]
+        frames.append(fr)
+    with open(output_coords, "w") as f:
+        json.dump({root_key: frames}, f, indent=2)
+
+
 def _mesh_project_landmarks(lmk_centered, lmk_keys, M_mesh2ENU, traj_ENU,
                              cam_origin, forward, right, up, intr):
-    """Project all mesh landmarks for all frames. Returns (verts_px, depths) dicts."""
+    """Project all mesh landmarks for all frames.
+
+    Returns (verts_px, depths, coords_cam, coords_world): pixel coordinates,
+    depth, the (n, 3) keypoint positions in the camera frame (X=right, Y=up,
+    Z=forward), and the same keypoints in the world ENU frame.
+    """
     # lmk_world: (n_frames, K, 3); M_mesh2ENU already folds in the (an)isotropic scale.
     lmk_world = traj_ENU[:, None, :] + np.einsum("fij,nj->fni", M_mesh2ENU, lmk_centered)
+    world_by_name = {name: lmk_world[:, k, :] for k, name in enumerate(lmk_keys)}
 
     verts_px, depths = {}, {}
-    for k, name in enumerate(lmk_keys):
-        u, v, d = _project_vertices(lmk_world[:, k, :], cam_origin, forward, right, up, intr)
+    for name, pw in world_by_name.items():
+        u, v, d = _project_vertices(pw, cam_origin, forward, right, up, intr)
         verts_px[name] = np.stack([u, v], axis=1)
         depths[name] = d
-    return verts_px, depths
+    coords_cam = _coords_wrt_camera(world_by_name, cam_origin, forward, right, up)
+    return verts_px, depths, coords_cam, world_by_name
 
 
 def _camera_basis(az_deg, el_deg, roll_deg=0.0):
@@ -745,6 +842,10 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
     cam_alt = _battery_altitude(_load_json(battery) if battery is not None else None)
     cam_origin = np.array([0.0, 0.0, cam_alt])
 
+    # Lock point = aircraft position perturbed by the lock deltas (used for range).
+    e_lk, n_lk, a_lk, _, _ = _camera_positions(route_data, battery, lock_deltas)
+    lock_ENU = np.stack([e_lk, n_lk, a_lk], axis=1)
+
     # Camera pointing: gimbal pose if given, else computed from trajectory + lock_deltas.
     if gimbal is not None:
         gdata = _load_json(gimbal)
@@ -788,7 +889,7 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
                 M_mesh2ENU = R_body2ENU @ mt["M_mesh2body"]              # (n, 3, 3)
                 traj_ENU = np.stack([X, Y, Z], axis=1)                   # (n, 3)
 
-                verts_px, depths = _mesh_project_landmarks(
+                verts_px, depths, coords_cam, coords_world = _mesh_project_landmarks(
                     mt["lmk_centered"], mt["lmk_keys"], M_mesh2ENU, traj_ENU,
                     cam_origin, forward, right, up, intr)
 
@@ -813,6 +914,18 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
                     output_json = route_path.replace("_trajectory.json", "_camera_view.json")
                 with open(output_json, "w") as f:
                     json.dump(result, f, indent=2)
+
+                # Paired 3D keypoint coordinates in the camera and world frames.
+                _write_coords(ids, coords_cam, mt["lmk_keys"],
+                              _sibling_output(output_json, "_coords_wrt_camera.json"),
+                              "coords_wrt_camera")
+                _write_coords(ids, coords_world, mt["lmk_keys"],
+                              _sibling_output(output_json, "_coords_wrt_world.json"),
+                              "coords_wrt_world")
+
+                # Paired per-frame range and aircraft velocity (world + camera frames).
+                _write_metadata(ids, traj_ENU, lock_ENU, cam_origin, forward, right, up, times,
+                                _sibling_output(output_json, "_metadata.json"))
 
                 # Write the rescaled aircraft config (full copy, body-aligned landmarks).
                 if rescale:
@@ -860,6 +973,7 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
         u, v, d = _project_vertices(p_enu, cam_origin, forward, right, up, intr)
         verts_px[name] = np.stack([u, v], axis=1)
         depths[name] = d
+    coords_cam = _coords_wrt_camera(verts_enu, cam_origin, forward, right, up)
 
     offset_px = verts_px["center"] - np.array([intr["cx"], intr["cy"]])
 
@@ -888,6 +1002,18 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
     with open(output_json, "w") as f:
         json.dump(result, f, indent=2)
 
+    # Paired 3D keypoint coordinates in the camera and world frames.
+    _write_coords(ids, coords_cam, list(verts_enu.keys()),
+                  _sibling_output(output_json, "_coords_wrt_camera.json"),
+                  "coords_wrt_camera")
+    _write_coords(ids, verts_enu, list(verts_enu.keys()),
+                  _sibling_output(output_json, "_coords_wrt_world.json"),
+                  "coords_wrt_world")
+
+    # Paired per-frame range and aircraft velocity (world + camera frames).
+    _write_metadata(ids, np.stack([X, Y, Z], axis=1), lock_ENU, cam_origin, forward, right, up,
+                    times, _sibling_output(output_json, "_metadata.json"))
+
     if output_video is None and route_path is not None:
         output_video = route_path.replace("_trajectory.json", "_camera_view.mp4")
     if output_video is not None:
@@ -906,9 +1032,9 @@ def generate_camera_views(trajectory, battery=None, gimbal=None, lock_deltas=Non
 
 
 if __name__ == "__main__":
-    traj = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightInstructions/TEST4_trajectory.json"
-    extra = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT4_extra.json"
-    battery = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightInstructions/TEST4_battery.json"
+    traj = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightInstructions/TEST5_trajectory.json"
+    extra = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT5_extra.json"
+    battery = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightInstructions/TEST5_battery.json"
 
     deltas = generate_lock_deltas(traj, extra)
     print(f"Generated {len(deltas['trajectory'])} lock delta entries.")
@@ -923,11 +1049,12 @@ if __name__ == "__main__":
     print("Saved video:", video)
 
     gimbal_path = traj.replace("_trajectory.json", "_gimbal_pose.json")
-    camera_cfg = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT4_camera.json"
-    aircraft_cfg = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT4_aircraft.json"
+    camera_cfg = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT5_camera.json"
+    #aircraft_cfg = "/home/borisef/projects/ABT_RoutesGui/ABT_FlightCharacteristics/ABT5_aircraft.json"
+    aircraft_cfg = "/home/borisef/data/3D_models/orlan/orlan.json"
     views = generate_camera_views(
         traj, battery=battery, gimbal=gimbal_path, lock_deltas=lock_deltas_path,
         camera=camera_cfg, aircraft=aircraft_cfg, output_json=None, output_video=None, gimbal_video=None,
-        output_combined=None, schematic_view=True, use_mesh=True, rescale=True)
+        output_combined=None, schematic_view=True, use_mesh=False, rescale=False)
     print(f"Generated {len(views['camera_view'])} camera-view frames.")
     print("First frame:", views["camera_view"][0])
