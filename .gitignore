@@ -4,7 +4,7 @@ __pycache__/
 .idea/
 
 # Customized Save outputs
-*_battery.json
+#*_battery.json
 *_inistate.json
-*_trajectory.json
+# *_trajectory.json
 *_route.png
